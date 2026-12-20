@@ -132,4 +132,17 @@ python test_api2mcp.py      # 27 tests, pure stdlib: mapping, $ref, filters, for
                             # auth, response truncation, doctor, full MCP round-trip, emit
 ```
 
+## Audit the server you just built
+
+api2mcp gives you an MCP server; it's worth knowing it's safe to point a client at.
+**AgentProof** runs a free, read-only check of an MCP endpoint against five controls —
+HTTPS, authentication, input validation, logging/audit trail, error handling — and
+signs the result:
+
+- Free mini-audit of your server: https://agentproofchain.com/audit/
+- The public **MCP Security Index** — how 1,100+ live MCP servers scored:
+  https://agentproofchain.com/leaderboard/
+
+(Separate project, same author. No account or install needed for the free check.)
+
 MIT licensed.
