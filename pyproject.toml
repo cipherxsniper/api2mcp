@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "api2mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "Turn any HTTP API into an MCP server from its OpenAPI/Swagger spec. One pure-stdlib file."
 readme = "README.md"
 requires-python = ">=3.8"

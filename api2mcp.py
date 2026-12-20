@@ -10,16 +10,22 @@ step to babysit, no framework: one pure-standard-library file.
     python api2mcp.py serve openapi.json --base-url https://api.example.com \
         --auth-header Authorization --auth-env API_TOKEN --auth-prefix "Bearer "
 
+    # big API? pick what you expose
+    python api2mcp.py serve openapi.json --tag Billing --methods get,post --max-tools 40
+
     # or freeze a standalone server file you can ship
     python api2mcp.py emit openapi.json -o example_mcp.py
 
     # inspect what tools it would expose, no server
     python api2mcp.py tools openapi.json
 
-The "one prompt" story: hand the three lines above (plus your spec URL) to any
-coding agent and it wires the server into a client. A natural-language spec can
-be turned into OpenAPI by an LLM first; api2mcp owns the deterministic,
-testable half — spec -> working MCP server.
+    # sanity-check a spec before wiring it up
+    python api2mcp.py doctor openapi.json --base-url https://api.example.com
+
+The "one prompt" story: hand the lines above (plus your spec URL) to any coding
+agent and it wires the server into a client. A natural-language spec can be
+turned into OpenAPI by an LLM first; api2mcp owns the deterministic, testable
+half — spec -> working MCP server.
 
 MIT licensed. Pure stdlib (json + urllib). YAML specs work if PyYAML is present.
 """
@@ -34,7 +40,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 MCP_PROTOCOL = "2024-11-05"
 HTTP_METHODS = ("get", "post", "put", "patch", "delete", "head", "options")
 
@@ -112,10 +118,34 @@ def _base_url(spec: dict, override: str | None) -> str:
     return ""
 
 
-def build_tools(spec: dict, base_url: str | None = None) -> tuple[list, dict]:
+def _matches_any(patterns, *candidates) -> bool:
+    """True if any regex in `patterns` matches any of the given candidate strings."""
+    for pat in patterns:
+        try:
+            rx = re.compile(pat)
+        except re.error:
+            rx = re.compile(re.escape(pat))
+        if any(c and rx.search(c) for c in candidates):
+            return True
+    return False
+
+
+def build_tools(spec: dict, base_url: str | None = None, *,
+                include=None, exclude=None, methods=None, tags=None) -> tuple[list, dict]:
     """Return (mcp_tools, bindings). mcp_tools is the tools/list payload;
-    bindings[name] carries what tools/call needs to make the HTTP request."""
+    bindings[name] carries what tools/call needs to make the HTTP request.
+
+    Optional selectors narrow what is exposed (all default to no filtering):
+      include  - list of regexes; keep a tool only if its name or path matches one
+      exclude  - list of regexes; drop a tool whose name or path matches one
+      methods  - iterable of HTTP methods (lowercased) to include, e.g. ["get","post"]
+      tags     - iterable of OpenAPI tags; keep only operations carrying one of them
+    """
     paths = spec.get("paths") or {}
+    allowed = {m.strip().lower() for m in methods if m and m.strip()} if methods else None
+    want_tags = {t for t in (tags or []) if t}
+    include = [p for p in (include or []) if p]
+    exclude = [p for p in (exclude or []) if p]
     used: set = set()
     tools, bindings = [], {}
 
@@ -124,18 +154,27 @@ def build_tools(spec: dict, base_url: str | None = None) -> tuple[list, dict]:
             continue
         shared_params = item.get("parameters", [])
         for method in HTTP_METHODS:
+            if allowed is not None and method not in allowed:
+                continue
             op = item.get(method)
             if not isinstance(op, dict):
                 continue
             op = resolve_ref(spec, op)
+            if want_tags and not (want_tags & set(op.get("tags") or [])):
+                continue
             name = _tool_name(method, path, op, used)
+            if (include and not _matches_any(include, name, path)) or \
+               (exclude and _matches_any(exclude, name, path)):
+                used.discard(name)  # release the name we tentatively reserved
+                continue
             params = (shared_params or []) + (op.get("parameters") or [])
             params = [resolve_ref(spec, p) for p in params]
 
             props: dict = {}
             required: list = []
             binding = {"method": method.upper(), "path": path,
-                       "path_params": [], "query_params": [], "header_params": [], "has_body": False}
+                       "path_params": [], "query_params": [], "header_params": [],
+                       "has_body": False, "body_kind": None}
 
             for p in params:
                 pname, loc = p.get("name"), p.get("in")
@@ -155,9 +194,13 @@ def build_tools(spec: dict, base_url: str | None = None) -> tuple[list, dict]:
             if isinstance(body, dict):
                 content = body.get("content", {})
                 json_schema = (content.get("application/json") or {}).get("schema")
-                if json_schema is not None:
-                    props["body"] = resolve_ref(spec, json_schema)
+                form_schema = (content.get("application/x-www-form-urlencoded") or {}).get("schema")
+                chosen, kind = (json_schema, "json") if json_schema is not None else \
+                               ((form_schema, "form") if form_schema is not None else (None, None))
+                if chosen is not None:
+                    props["body"] = resolve_ref(spec, chosen)
                     binding["has_body"] = True
+                    binding["body_kind"] = kind
                     if body.get("required"):
                         required.append("body")
 
@@ -176,13 +219,22 @@ def build_tools(spec: dict, base_url: str | None = None) -> tuple[list, dict]:
 # ------------------------------------------------------------- HTTP execution
 class ApiCaller:
     def __init__(self, base_url: str, bindings: dict, *, timeout=30,
-                 auth_header=None, auth_value=None, extra_headers=None):
+                 auth_header=None, auth_value=None, auth_query=None,
+                 extra_headers=None, max_response_bytes=0):
         self.base_url = base_url.rstrip("/")
         self.bindings = bindings
         self.timeout = timeout
         self.auth_header = auth_header
         self.auth_value = auth_value
+        self.auth_query = auth_query
         self.extra_headers = extra_headers or {}
+        self.max_response_bytes = max_response_bytes or 0
+
+    def _cap(self, body: str) -> str:
+        if self.max_response_bytes and len(body) > self.max_response_bytes:
+            return body[:self.max_response_bytes] + \
+                f"\n...[truncated by api2mcp: {len(body)} bytes total, limit {self.max_response_bytes}]"
+        return body
 
     def call(self, name: str, args: dict) -> dict:
         b = self.bindings[name]
@@ -194,6 +246,8 @@ class ApiCaller:
         url = self.base_url + path
 
         query = [(q, args[q]) for q in b["query_params"] if q in args and args[q] is not None]
+        if self.auth_query and self.auth_value:
+            query.append((self.auth_query, self.auth_value))
         if query:
             url += ("&" if "?" in url else "?") + urllib.parse.urlencode(query, doseq=True)
 
@@ -207,15 +261,19 @@ class ApiCaller:
 
         data = None
         if b["has_body"] and "body" in args:
-            data = json.dumps(args["body"]).encode("utf-8")
-            headers["Content-Type"] = "application/json"
+            if b.get("body_kind") == "form" and isinstance(args["body"], dict):
+                data = urllib.parse.urlencode(args["body"], doseq=True).encode("utf-8")
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+            else:
+                data = json.dumps(args["body"]).encode("utf-8")
+                headers["Content-Type"] = "application/json"
 
         req = urllib.request.Request(url, data=data, method=b["method"], headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                return {"status": r.status, "body": r.read().decode("utf-8", "replace")}
+                return {"status": r.status, "body": self._cap(r.read().decode("utf-8", "replace"))}
         except urllib.error.HTTPError as e:
-            return {"status": e.code, "body": e.read().decode("utf-8", "replace"), "error": True}
+            return {"status": e.code, "body": self._cap(e.read().decode("utf-8", "replace")), "error": True}
         except urllib.error.URLError as e:
             return {"status": 0, "body": f"request failed: {e.reason}", "error": True}
 
@@ -296,27 +354,99 @@ class MCPServer:
 
 # --------------------------------------------------------------- auth wiring
 def _auth_value(args) -> str | None:
-    if not args.auth_env:
+    env = getattr(args, "auth_env", None)
+    if not env:
         return None
-    raw = os.environ.get(args.auth_env)
+    raw = os.environ.get(env)
     if raw is None:
-        sys.stderr.write(f"api2mcp: auth env var {args.auth_env} is not set\n")
+        sys.stderr.write(f"api2mcp: auth env var {env} is not set\n")
         return None
-    return f"{args.auth_prefix}{raw}" if args.auth_prefix else raw
+    prefix = getattr(args, "auth_prefix", "") or ""
+    return f"{prefix}{raw}" if prefix else raw
+
+
+def _parse_headers(items) -> dict:
+    """Turn ['K: V', 'X-Id:7'] into {'K':'V','X-Id':'7'}. Bad entries are skipped with a warning."""
+    out: dict = {}
+    for it in items or []:
+        if ":" not in it:
+            sys.stderr.write(f"api2mcp: ignoring --header without ':' -> {it!r}\n")
+            continue
+        k, v = it.split(":", 1)
+        k = k.strip()
+        if k:
+            out[k] = v.strip()
+    return out
+
+
+def _auth_hint(spec: dict) -> str | None:
+    """If the spec declares a security scheme and the user gave no auth flag,
+    return a one-line hint about which flag to use. Best effort, never fatal."""
+    schemes = (spec.get("components") or {}).get("securitySchemes") \
+        or spec.get("securityDefinitions") or {}
+    for nm, s in schemes.items() if isinstance(schemes, dict) else []:
+        if not isinstance(s, dict):
+            continue
+        typ = (s.get("type") or "").lower()
+        if typ == "apikey":
+            loc, pname = s.get("in"), s.get("name", "api_key")
+            if loc == "query":
+                return f"spec wants API key '{pname}' in query: --auth-query {pname} --auth-env KEY"
+            return f"spec wants API key header '{pname}': --auth-header {pname} --auth-env KEY"
+        if typ in ("http", "basic") and (s.get("scheme", "").lower() == "bearer" or typ == "basic"):
+            kind = "Bearer " if s.get("scheme", "").lower() == "bearer" else ""
+            return f"spec wants HTTP {s.get('scheme', typ)} auth: " \
+                   f'--auth-header Authorization --auth-env TOKEN --auth-prefix "{kind}"'
+        if typ == "oauth2":
+            return "spec uses OAuth2; obtain a token out of band, then --auth-header Authorization --auth-env TOKEN --auth-prefix \"Bearer \""
+    return None
+
+
+def _opts(args) -> dict:
+    """Pull optional selector/transport flags off args with safe defaults (so an
+    old-style argparse.Namespace without the newer flags still works)."""
+    methods = getattr(args, "methods", None)
+    return {
+        "include": getattr(args, "include", None),
+        "exclude": getattr(args, "exclude", None),
+        "methods": [m for m in methods.split(",")] if methods else None,
+        "tags": getattr(args, "tag", None),
+        "headers": _parse_headers(getattr(args, "header", None)),
+        "auth_query": getattr(args, "auth_query", None),
+        "max_response_bytes": getattr(args, "max_response_bytes", 0) or 0,
+        "max_tools": getattr(args, "max_tools", None),
+    }
 
 
 def _make_caller(spec, args) -> tuple[list, ApiCaller]:
-    base = _base_url(spec, args.base_url)
+    base = _base_url(spec, getattr(args, "base_url", None))
     if not base:
         raise SystemExit("api2mcp: no base URL in the spec; pass --base-url https://api.example.com")
-    tools, bindings = build_tools(spec, base)
-    caller = ApiCaller(base, bindings,
-                       auth_header=args.auth_header, auth_value=_auth_value(args))
+    o = _opts(args)
+    tools, bindings = build_tools(spec, base, include=o["include"], exclude=o["exclude"],
+                                  methods=o["methods"], tags=o["tags"])
+    if o["max_tools"] and len(tools) > o["max_tools"]:
+        sys.stderr.write(f"api2mcp: {len(tools)} tools matched; keeping the first {o['max_tools']} "
+                         f"(narrow with --include/--tag/--methods)\n")
+        keep = {t["name"] for t in tools[:o["max_tools"]]}
+        tools = [t for t in tools if t["name"] in keep]
+        bindings = {n: b for n, b in bindings.items() if n in keep}
+
+    auth_header = getattr(args, "auth_header", None)
+    auth_val = _auth_value(args)
+    if not auth_header and not o["auth_query"] and not auth_val:
+        hint = _auth_hint(spec)
+        if hint:
+            sys.stderr.write(f"api2mcp: no auth flag given, but {hint}\n")
+
+    caller = ApiCaller(base, bindings, auth_header=auth_header, auth_value=auth_val,
+                       auth_query=o["auth_query"], extra_headers=o["headers"],
+                       max_response_bytes=o["max_response_bytes"])
     return tools, caller
 
 
 def _server_name(spec, args) -> str:
-    if args.name:
+    if getattr(args, "name", None):
         return args.name
     title = (spec.get("info") or {}).get("title") or "api"
     return re.sub(r"[^A-Za-z0-9_-]+", "-", title).strip("-").lower() or "api"
@@ -329,20 +459,26 @@ import os, sys, json
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from api2mcp import ApiCaller, MCPServer
 
+SERVER_NAME = {server_name!r}
 BASE_URL = {base_url!r}
 TOOLS = json.loads({tools_json!r})
 BINDINGS = json.loads({bindings_json!r})
 AUTH_HEADER = {auth_header!r}
+AUTH_QUERY = {auth_query!r}
 AUTH_ENV = {auth_env!r}
 AUTH_PREFIX = {auth_prefix!r}
+EXTRA_HEADERS = json.loads({extra_headers_json!r})
+MAX_RESPONSE_BYTES = {max_response_bytes!r}
 
 
 def main():
     val = None
     if AUTH_ENV and os.environ.get(AUTH_ENV):
         val = (AUTH_PREFIX or "") + os.environ[AUTH_ENV]
-    caller = ApiCaller(BASE_URL, BINDINGS, auth_header=AUTH_HEADER, auth_value=val)
-    MCPServer({server_name!r}, TOOLS, caller).serve_forever()
+    caller = ApiCaller(BASE_URL, BINDINGS, auth_header=AUTH_HEADER, auth_value=val,
+                       auth_query=AUTH_QUERY, extra_headers=EXTRA_HEADERS,
+                       max_response_bytes=MAX_RESPONSE_BYTES)
+    MCPServer(SERVER_NAME, TOOLS, caller).serve_forever()
 
 
 if __name__ == "__main__":
@@ -357,12 +493,18 @@ def cmd_emit(args):
     code = EMIT_TEMPLATE.format(
         server_name=name, version=VERSION, base_url=caller.base_url,
         tools_json=json.dumps(tools), bindings_json=json.dumps(caller.bindings),
-        auth_header=args.auth_header, auth_env=args.auth_env, auth_prefix=args.auth_prefix,
+        auth_header=getattr(args, "auth_header", None),
+        auth_query=getattr(args, "auth_query", None),
+        auth_env=getattr(args, "auth_env", None),
+        auth_prefix=getattr(args, "auth_prefix", ""),
+        extra_headers_json=json.dumps(caller.extra_headers),
+        max_response_bytes=caller.max_response_bytes,
     )
-    if args.out and args.out != "-":
-        with open(args.out, "w", encoding="utf-8", newline="\n") as f:
+    out = getattr(args, "out", "-")
+    if out and out != "-":
+        with open(out, "w", encoding="utf-8", newline="\n") as f:
             f.write(code)
-        print(f"wrote {args.out}  ({len(tools)} tools, base {caller.base_url})", file=sys.stderr)
+        print(f"wrote {out}  ({len(tools)} tools, base {caller.base_url})", file=sys.stderr)
     else:
         sys.stdout.write(code)
 
@@ -370,7 +512,7 @@ def cmd_emit(args):
 def cmd_tools(args):
     spec = load_spec(args.spec)
     tools, caller = _make_caller(spec, args)
-    if args.json:
+    if getattr(args, "json", False):
         print(json.dumps(tools, indent=2))
         return
     print(f"# {_server_name(spec, args)} -> {len(tools)} MCP tools  (base {caller.base_url})")
@@ -391,6 +533,38 @@ def cmd_serve(args):
     MCPServer(name, tools, caller).serve_forever()
 
 
+def cmd_doctor(args):
+    """Sanity-check a spec: what it is, its base URL, how many operations and
+    tools, request-body kinds, and an auth hint. No server, no API calls."""
+    spec = load_spec(args.spec)
+    info = spec.get("info") or {}
+    kind = ("OpenAPI " + str(spec["openapi"])) if spec.get("openapi") else \
+           (("Swagger " + str(spec["swagger"])) if spec.get("swagger") else "unknown spec type")
+    paths = spec.get("paths") or {}
+    n_ops = sum(1 for _p, it in paths.items() if isinstance(it, dict)
+                for m in HTTP_METHODS if isinstance(it.get(m), dict))
+    base = _base_url(spec, getattr(args, "base_url", None))
+    print(f"api2mcp doctor {VERSION}")
+    print(f"  spec:        {kind}  -  {info.get('title', '(no title)')} v{info.get('version', '?')}")
+    print(f"  base URL:    {base or '(none — pass --base-url)'}")
+    print(f"  paths:       {len(paths)}   operations: {n_ops}")
+    if not base:
+        print("  ! no base URL; serve/emit/tools will refuse until --base-url is given")
+        hint = _auth_hint(spec)
+        if hint:
+            print(f"  auth:        {hint}")
+        return
+    tools, caller = _make_caller(spec, args)
+    jsons = sum(1 for b in caller.bindings.values() if b.get("body_kind") == "json")
+    forms = sum(1 for b in caller.bindings.values() if b.get("body_kind") == "form")
+    print(f"  tools:       {len(tools)}  exposed (of {n_ops} operations, after any filters)")
+    print(f"  bodies:      {jsons} json, {forms} form-urlencoded")
+    hint = _auth_hint(spec)
+    print(f"  auth:        {hint or 'no security scheme declared in the spec'}")
+    if tools:
+        print("  sample:      " + ", ".join(t["name"] for t in tools[:6]) + (" ..." if len(tools) > 6 else ""))
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="api2mcp", description="Turn any HTTP API into an MCP server.")
     p.add_argument("--version", action="version", version=f"api2mcp {VERSION}")
@@ -401,8 +575,21 @@ def build_parser():
         sp.add_argument("--base-url", help="override the API base URL")
         sp.add_argument("--name", help="MCP server name (default: from spec title)")
         sp.add_argument("--auth-header", help="header name for auth, e.g. Authorization")
+        sp.add_argument("--auth-query", help="query-param name for auth (API key in the URL)")
         sp.add_argument("--auth-env", help="env var holding the auth value (never inlined)")
         sp.add_argument("--auth-prefix", default="", help='prefix for the value, e.g. "Bearer "')
+        sp.add_argument("--header", action="append", metavar="'K: V'",
+                        help="extra static header to send on every call (repeatable)")
+        sp.add_argument("--include", action="append", metavar="REGEX",
+                        help="expose only tools whose name or path matches (repeatable)")
+        sp.add_argument("--exclude", action="append", metavar="REGEX",
+                        help="drop tools whose name or path matches (repeatable)")
+        sp.add_argument("--methods", help="comma list of HTTP methods to include, e.g. get,post")
+        sp.add_argument("--tag", action="append",
+                        help="expose only operations carrying this OpenAPI tag (repeatable)")
+        sp.add_argument("--max-tools", type=int, help="cap the number of tools exposed")
+        sp.add_argument("--max-response-bytes", type=int, default=0,
+                        help="truncate response bodies longer than N (0 = no limit)")
 
     sp = sub.add_parser("serve", help="run the API as an MCP server over stdio")
     add_common(sp)
@@ -417,6 +604,10 @@ def build_parser():
     add_common(sp)
     sp.add_argument("--json", action="store_true", help="print the tools/list payload as JSON")
     sp.set_defaults(func=cmd_tools)
+
+    sp = sub.add_parser("doctor", help="sanity-check a spec (no server, no API calls)")
+    add_common(sp)
+    sp.set_defaults(func=cmd_doctor)
     return p
 
 

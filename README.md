@@ -31,6 +31,29 @@ api2mcp serve openapi.json \
 
 # freeze a standalone server file you can commit / ship
 api2mcp emit openapi.json -o example_mcp.py
+
+# sanity-check a spec before wiring it up (no server, no API calls)
+api2mcp doctor openapi.json --base-url https://api.example.com
+```
+
+## Selecting tools (big APIs)
+
+A 300-endpoint spec becomes 300 tools, which overwhelms most MCP clients. Narrow
+what you expose — the same flags work on `serve`, `emit`, `tools`, and `doctor`:
+
+```bash
+--tag Billing --tag Users     # only operations carrying these OpenAPI tags
+--methods get,post            # only these HTTP methods
+--include '^user_'            # keep tools whose name or path matches a regex
+--exclude '/internal'         # drop tools whose name or path matches a regex
+--max-tools 40                # hard cap (keeps the first N that matched)
+```
+
+Other run-time knobs:
+
+```bash
+--header 'X-Api-Version: 2'   # extra static header on every call (repeatable)
+--max-response-bytes 100000   # truncate huge response bodies (protects context)
 ```
 
 Add the server to an MCP client (Claude Desktop / Ocean Code / any MCP host):
@@ -63,15 +86,21 @@ come back as a tool error (`isError: true`) rather than crashing the server.
 
 ## Auth
 
-Secrets are **never inlined**. You name a header and an environment variable; api2mcp reads
-the value at run time:
+Secrets are **never inlined**. You name where the credential goes and an environment
+variable; api2mcp reads the value at run time:
 
 ```bash
+# as a header (bearer, API-key header, etc.)
 --auth-header Authorization --auth-env API_TOKEN --auth-prefix "Bearer "
 # sends:  Authorization: Bearer <value of $API_TOKEN>
+
+# or as a query parameter (API key in the URL)
+--auth-query api_key --auth-env API_TOKEN
+# sends:  ...?api_key=<value of $API_TOKEN>
 ```
 
-`emit` writes the header name and env var name into the file — never the secret.
+`doctor` reads the spec's declared security scheme and prints the exact flag to use.
+`emit` writes the header/query name and env var name into the file — never the secret.
 
 ## The emitted server
 
@@ -79,19 +108,24 @@ the value at run time:
 `pip install api2mcp`, or keep `api2mcp.py` next to the emitted file. All the spec data
 (tools + request bindings) is frozen into the emitted file, so it needs no spec at run time.
 
-## Scope (v0.1)
+## Scope (v0.2)
 
 - OpenAPI 3.x and Swagger 2.0. JSON always; YAML if `PyYAML` is installed.
-- JSON request bodies. One base URL per server (multi-server specs: pass `--base-url`).
-- Auth via a single header from an env var (bearer, API-key header, etc.).
+- JSON **and** `application/x-www-form-urlencoded` request bodies.
+- One base URL per server (multi-server specs: pass `--base-url`).
+- Auth as a header **or** a query parameter, value from an env var (never inlined).
+- Tool selection by tag / method / name-regex / path-regex, with a hard cap.
+- Static extra headers and response-body truncation.
 - Local `$ref` resolution (`#/components/...`); remote `$ref`s are left untouched.
 
-Not yet: OAuth flows, `multipart`/form bodies, response-schema typing, cookie params.
+Not yet: OAuth token flows (bring your own token), `multipart` bodies,
+response-schema typing, cookie params.
 
 ## Develop
 
 ```bash
-python test_api2mcp.py      # 13 tests, pure stdlib: mapping, $ref, full MCP round-trip, emit
+python test_api2mcp.py      # 27 tests, pure stdlib: mapping, $ref, filters, form/query/header
+                            # auth, response truncation, doctor, full MCP round-trip, emit
 ```
 
 MIT licensed.
