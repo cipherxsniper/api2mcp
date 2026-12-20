@@ -2,6 +2,16 @@
 
 All notable changes to api2mcp (published on PyPI as [`api2mcp-lite`](https://pypi.org/project/api2mcp-lite/)) are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-12-20
+
+### Added
+- Every emitted server file now carries a one-line header pointer to a free,
+  read-only security audit (`https://agentproofchain.com/audit/`) — five standard
+  controls (HTTPS, authentication, input validation, logging, error handling).
+- `emit` and `doctor` print the same one-line audit pointer to stderr after a run,
+  at the moment you've just built or inspected a server. Cosmetic only — it never
+  touches the generated code, the stdout stream, or how the server runs.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added

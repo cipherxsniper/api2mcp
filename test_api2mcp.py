@@ -391,6 +391,22 @@ class TestDoctorAndHelpers(unittest.TestCase):
         self.assertIn("operations: 5", out)
         self.assertIn("tools:", out)
         self.assertIn("form-urlencoded", out)
+        self.assertIn("agentproofchain.com/audit", out)
+
+    def test_emit_carries_audit_link(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(FORM_SPEC, f)
+            path = f.name
+        buf, old = io.StringIO(), sys.stdout
+        sys.stdout = buf
+        try:
+            api2mcp.cmd_emit(make_ns(spec=path, out="-"))
+        finally:
+            sys.stdout = old
+            os.unlink(path)
+        code = buf.getvalue()
+        self.assertIn("agentproofchain.com/audit", code)
+        self.assertIn("from api2mcp import ApiCaller, MCPServer", code)
 
 
 if __name__ == "__main__":
