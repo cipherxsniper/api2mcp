@@ -5,8 +5,12 @@ MCP tool** over stdio, proxying each call to the real API. One pure-standard-lib
 file. No codegen to babysit, no framework.
 
 ```bash
-pip install api2mcp     # or just copy api2mcp.py — it's stdlib only
+pip install api2mcp-lite     # or just copy api2mcp.py — it's stdlib only
 ```
+
+This installs the `api2mcp` command (also available as `api2mcp-lite`). The import
+module is `api2mcp`. (The bare `api2mcp` name on PyPI is an unrelated project, so this
+one-file pure-stdlib tool ships as **`api2mcp-lite`**.)
 
 ## One prompt
 

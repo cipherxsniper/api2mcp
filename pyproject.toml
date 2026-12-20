@@ -3,7 +3,7 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "api2mcp"
+name = "api2mcp-lite"
 version = "0.2.0"
 description = "Turn any HTTP API into an MCP server from its OpenAPI/Swagger spec. One pure-stdlib file."
 readme = "README.md"
@@ -26,6 +26,7 @@ yaml = ["pyyaml>=5.1"]
 Homepage = "https://github.com/cipherxsniper/api2mcp"
 
 [project.scripts]
+api2mcp-lite = "api2mcp:main"
 api2mcp = "api2mcp:main"
 
 [tool.setuptools]
